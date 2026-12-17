@@ -6,7 +6,7 @@ from aiogram.filters import Command, CommandStart
 from app.commands import set_admin_commands
 from app.keyboards import cabinet_menu, main_menu
 from app.services.users import current_subscription, register
-from app.texts import CABINET, MATERIALS, STUDY
+from app.texts import CABINET, MATERIALS
 
 router = Router()
 
@@ -22,17 +22,6 @@ async def start(message, session, settings):
 @router.message(F.text == MATERIALS)
 async def materials(message):
     await message.answer("бесплатные материалы скоро появятся здесь")
-
-
-@router.message(Command("study"))
-@router.message(F.text == STUDY)
-async def study(message):
-    await message.answer("раздел занятий языками ещё готовится")
-
-
-@router.message(Command("settings"))
-async def settings_menu(message):
-    await message.answer("настройки языков и рассылки появятся позже")
 
 
 @router.message(Command("support"))

@@ -75,6 +75,8 @@ class UserSettings(Base):
     user_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
+    language_change: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    paused: Mapped[bool] = mapped_column(server_default="false")
     notification_time: Mapped[time | None] = mapped_column(Time())
     enabled: Mapped[bool] = mapped_column(server_default="false")
 

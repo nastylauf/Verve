@@ -144,7 +144,14 @@ async def test_telegram_routes_with_redis(database, monkeypatch):
         pytest.skip("set VERVE_TEST_REDIS_URL to an isolated Redis")
     admin_id = 9010000002
     user_id = 9010000003
-    settings = Settings(_env_file=None, bot_token="123456:example", admin_ids={admin_id})
+    settings = Settings(
+        _env_file=None,
+        bot_token="123456:example",
+        admin_ids={admin_id},
+        callback_limit=50,
+        app_env="test",
+        ai_mock=True,
+    )
     redis = Redis.from_url(redis_url)
     async with Bot(settings.bot_token.get_secret_value()).context() as bot:
         dispatcher = create_dispatcher(settings, redis, database, bot.id)
@@ -157,7 +164,7 @@ async def test_telegram_routes_with_redis(database, monkeypatch):
             update_id += 1
             sender = {"id": person, "is_bot": False, "first_name": "demo"}
             message = {
-                "message_id": update_id,
+                "message_id": 611 if callback and content.endswith(":reply") else update_id,
                 "date": 1700000000,
                 "chat": {"id": person, "type": "private"},
                 "from": sender,
@@ -206,7 +213,7 @@ async def test_telegram_routes_with_redis(database, monkeypatch):
                 ]
             ):
                 if index % 5 == 0:
-                    await redis.delete(f"verve:{bot.id}:rate:{user_id}")
+                    await redis.delete(f"verve:{bot.id}:rate:{user_id}:message")
                 (response,) = await feed(user_id, command)
                 assert isinstance(response, SendMessage)
                 assert phrase in response.text
@@ -225,7 +232,7 @@ async def test_telegram_routes_with_redis(database, monkeypatch):
                 in (await feed(user_id, f"subscription:{user_id}", callback=True))[1].text
             )
             assert "доступ закрыт" in (await feed(user_id, "/admin"))[0].text
-            await redis.delete(f"verve:{bot.id}:rate:{admin_id}")
+            await redis.delete(f"verve:{bot.id}:rate:{admin_id}:message")
             assert "админ-панель" in (await feed(admin_id, "/admin"))[0].text
             assert (
                 "пользователей:"
@@ -238,8 +245,10 @@ async def test_telegram_routes_with_redis(database, monkeypatch):
             assert f"ID: {user_id}" in (await feed(admin_id, str(user_id)))[0].text
             await feed(admin_id, f"admin:find:{admin_id}", callback=True)
             assert "отменено" in (await feed(admin_id, "/cancel"))[0].text
+            for _ in range(settings.message_limit - 3):
+                await feed(admin_id, "/support")
             assert await feed(admin_id, "/admin") == []
-            await redis.delete(f"verve:{bot.id}:rate:{admin_id}")
+            await redis.delete(f"verve:{bot.id}:rate:{admin_id}:message")
             welcome, commands = await feed(admin_id, "/start")
             assert isinstance(welcome, SendMessage)
             assert isinstance(commands, SetMyCommands)
@@ -249,41 +258,119 @@ async def test_telegram_routes_with_redis(database, monkeypatch):
 
             from app.database.clubs import ClubSlot
 
-            await redis.delete(f"verve:{bot.id}:rate:{user_id}")
+            await redis.delete(f"verve:{bot.id}:rate:{user_id}:message")
             (denied,) = await feed(user_id, f"club:new:0:{user_id}", callback=True)
             assert denied.show_alert
-            await feed(admin_id, f"club:new:0:{admin_id}", callback=True)
-            date = (datetime.now(UTC) + timedelta(days=2)).strftime("%d.%m.%Y %H:%M UTC")
-            for content in [
-                "EN",
-                "demo",
-                "description",
-                date,
-                "a2",
-                "120,50",
-                "1",
-                {"photo": [dict(file_id="photo", file_unique_id="photo", width=10, height=10)]},
-                "workbook",
-                "\n".join(f"word {i} — explanation — перевод" for i in range(5)),
-                "https://example.org/secret",
-            ]:
-                await redis.delete(f"verve:{bot.id}:rate:{admin_id}")
-                responses = await feed(admin_id, content)
-            publish = responses[-1].reply_markup.inline_keyboard[0][0].callback_data
-            slot_id = int(publish.split(":")[2])
-            try:
-                await feed(admin_id, publish, callback=True)
-                listing = await feed(user_id, f"club:list:EN:{user_id}", callback=True)
-                assert "120.50" in listing[-1].caption
-                assert "secret" not in listing[-1].caption
-                await feed(admin_id, f"club:cancel:{slot_id}:{admin_id}", callback=True)
-                async with database() as session:
-                    assert (await session.get(ClubSlot, slot_id)).status == "cancelled"
-            finally:
-                async with database.begin() as session:
-                    await session.execute(delete(ClubSlot).where(ClubSlot.id == slot_id))
+            assert settings.openai_api_key is None
+            ai_call = AsyncMock(side_effect=AssertionError("unexpected AI call"))
+            with monkeypatch.context() as club_patch:
+                club_patch.setattr("app.services.ai.AIService.call", ai_call)
+                await feed(admin_id, f"club:new:0:{admin_id}", callback=True)
+                date = (datetime.now(UTC) + timedelta(days=2)).strftime("%d.%m.%Y %H:%M UTC")
+                for content in [
+                    "EN",
+                    "demo",
+                    "description",
+                    date,
+                    "a2",
+                    "120,50",
+                    "1",
+                    {"photo": [dict(file_id="photo", file_unique_id="photo", width=10, height=10)]},
+                    "workbook",
+                    "https://example.org/secret",
+                ]:
+                    await redis.delete(f"verve:{bot.id}:rate:{admin_id}:message")
+                    responses = await feed(admin_id, content)
+                    if content == "workbook":
+                        assert "https://" in responses[-1].text
+                publish = responses[-1].reply_markup.inline_keyboard[0][0].callback_data
+                slot_id = int(publish.split(":")[2])
+                try:
+                    await feed(admin_id, publish, callback=True)
+                    listing = await feed(user_id, f"club:list:EN:{user_id}", callback=True)
+                    assert "120.50" in listing[-1].caption
+                    assert "secret" not in listing[-1].caption
+                    await feed(admin_id, f"club:cancel:{slot_id}:{admin_id}", callback=True)
+                    async with database() as session:
+                        assert (await session.get(ClubSlot, slot_id)).status == "cancelled"
+                finally:
+                    async with database.begin() as session:
+                        await session.execute(delete(ClubSlot).where(ClubSlot.id == slot_id))
+            ai_call.assert_not_called()
+            from types import SimpleNamespace
+
+            from sqlalchemy import select
+
+            from app.database.repositories.users import find_user
+            from app.database.study import Binding
+            from app.services.digests import delivery, schedule
+
+            async def click(action):
+                return (await feed(user_id, f"s:{user_id}:{action}", callback=True))[-1]
+
+            assert "язык" in (await click("setup")).text
+            assert "уровень" in (await click("language:FR")).text
+            assert "время" in (await click("level:3")).text
+            assert "сохранены" in (await feed(user_id, "00:00 UTC"))[-1].text
+            await schedule(database)
+            async with database() as session:
+                profile = await find_user(session, user_id)
+                job = await session.scalar(
+                    select(NotificationJob)
+                    .filter_by(type="digest")
+                    .where(NotificationJob.dedupe_key.like(f"digest:{profile.id}:%"))
+                )
+            await delivery(database, bot)(job.payload)
+            send.return_value = SimpleNamespace(message_id=611)
+            day = job.payload["day"]
+            assert "[демо]" in (await click(f"read:FR:{day}")).text
+            async with database() as session:
+                assert await session.get(Binding, (user_id, 611))
+            await redis.delete(f"verve:ai:rate:{user_id}")
+            reply = {
+                "text": "Les oiseaux chantent.",
+                "reply_to_message": {
+                    "message_id": 611,
+                    "date": 1700000000,
+                    "chat": {"type": "private", "id": user_id},
+                },
+            }
+            for _ in range(2):
+                feedback, nav = await feed(user_id, reply)
+                assert "[демо]" in feedback.text
+                assert "✅" in nav.reply_markup.inline_keyboard[0][0].text
+            async with database.begin() as session:
+                await session.delete(await session.get(NotificationJob, job.id))
+            assert "напиши ответ" in (await click("reply")).text
+            assert "[демо]" in (await feed(user_id, "Les oiseaux chantent."))[0].text
+            assert "язык" in (await feed(user_id, f"trial:{user_id}", callback=True))[-1].text
+            await click("language:FR")
+            assert "тем" in (await click("level:4")).text
+            for action in ("topic:1", "topic:2", "page:2", "topic:24"):
+                await click(action)
+            assert "второй" in (await click("done")).text
+            await click("finish")
+            assert "сохранены" in (await feed(user_id, "10:00 Europe/Moscow"))[-1].text
+            async with database.begin() as session:
+                await session.execute(
+                    delete(NotificationJob).where(
+                        NotificationJob.dedupe_key.like(f"trial:{profile.id}:%")
+                    )
+                )
+            settings.callback_limit = 5
+            await redis.delete(f"verve:{bot.id}:rate:{user_id}:callback")
+            for _ in range(5):
+                assert "позже" in (await click("later")).text
+            assert "подожди" in (await click("later")).text
+            assert "ryuwork" in (await feed(user_id, "/support"))[-1].text
         finally:
-            await redis.delete(*(f"verve:{bot.id}:rate:{person}" for person in (admin_id, user_id)))
+            await redis.delete(
+                *(
+                    f"verve:{bot.id}:rate:{person}:{kind}"
+                    for person in (admin_id, user_id)
+                    for kind in ("message", "callback")
+                )
+            )
             await dispatcher.storage.close()
             async with database.begin() as session:
                 from app.database.repositories.users import find_user
@@ -441,7 +528,6 @@ async def test_last_club_seat_and_payment_replay(database, monkeypatch):
             photo="test",
             workbook="test",
             workbook_kind="text",
-            words="test",
             meeting_url="https://example.org",
             status="published",
         )
@@ -495,12 +581,33 @@ async def test_last_club_seat_and_payment_replay(database, monkeypatch):
                     NotificationJob.payload["event"].astext == "workbook",
                 )
             )
+            reminder_query = select(NotificationJob).where(
+                NotificationJob.payload["booking"].astext == str(oid),
+                NotificationJob.payload["event"].astext == "reminder",
+                NotificationJob.status == "pending",
+            )
+            initial = await s.scalar(reminder_query)
+            assert initial.scheduled_at == slot.starts_at - timedelta(minutes=15)
             await change_slot(s, slot.id, datetime.now(UTC) + timedelta(minutes=10))
         bot = AsyncMock()
-        await delivery(database, bot)(job.payload)
+        await run_one(database, {"club": delivery(database, bot)})
         await delivery(database, bot)(job.payload)
         bot.send_message.assert_awaited_once()
+        assert bot.send_message.await_args.args[1] == "test"
         async with database.begin() as s:
+            reminder = (await s.scalars(reminder_query)).one()
+            assert (await s.get(NotificationJob, job.id)).status == "done"
+            reminder.status = "running"
+            reminder.scheduled_at = datetime.now(UTC) - timedelta(minutes=2)
+            reminder.lease_until = datetime.now(UTC) - timedelta(minutes=1)
+            reminder.lease_token = uuid4()
+        restarted_bot = AsyncMock()
+        await run_one(database, {"club": delivery(database, restarted_bot)})
+        restarted_bot.send_message.assert_awaited_once()
+        text = restarted_bot.send_message.await_args.args[1]
+        assert slot.meeting_url in text and "words/phrases" not in text
+        async with database.begin() as s:
+            assert (await s.get(NotificationJob, reminder.id)).status == "done"
             await change_slot(s, slot.id)
             assert (await s.get(Payment, event["id"])).status == "review"
             await reconcile(s, {**event, "refunded_amount": event["amount"]})
@@ -543,7 +650,6 @@ async def test_late_payment_and_redirect(database, monkeypatch):
             photo="photo",
             workbook="file",
             workbook_kind="document",
-            words="words",
             meeting_url="https://example.org/",
             status="published",
         )
@@ -603,7 +709,6 @@ async def test_late_payment_and_redirect(database, monkeypatch):
             photo="photo",
             workbook="file",
             workbook_kind="document",
-            words="words",
             meeting_url="https://example.org/",
             status="published",
         )
@@ -652,3 +757,30 @@ async def test_late_payment_and_redirect(database, monkeypatch):
             await session.execute(delete(Booking).where(Booking.slot_id == slot.id))
             await session.delete(await session.get(ClubSlot, slot.id))
             await session.delete(await session.get(User, user.id))
+
+
+@pytest.mark.parametrize("language", ["EN", "FR", "DE", "ES", "ZH"])
+async def test_club_reminder_without_selection(language):
+    from types import SimpleNamespace
+
+    from app.services.clubs import send_club_message
+    from app.services.workbook import parse_step
+
+    now = datetime.now(UTC)
+    document = SimpleNamespace(file_id="opaque-id", file_size=1024)
+    fields = parse_step("workbook", SimpleNamespace(document=document, text=None), {})
+    assert fields == {"workbook": document.file_id, "workbook_kind": "document"}
+    slot = SimpleNamespace(
+        **fields,
+        language=language,
+        starts_at=now + timedelta(minutes=15),
+        meeting_url="https://example.org/meeting",
+    )
+    bot = AsyncMock()
+    await send_club_message(bot, 42, "workbook", slot, now)
+    bot.send_document.assert_awaited_once_with(42, document.file_id)
+    await send_club_message(bot, 42, "reminder", slot, now)
+    bot.send_message.assert_awaited_once()
+    text = bot.send_message.await_args.args[1]
+    assert "15" in text and slot.meeting_url in text and document.file_id not in text
+    assert not any(term in text for term in ("5 cool", "cinq", "fünf", "cinco", "五个"))

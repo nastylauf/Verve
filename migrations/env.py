@@ -3,7 +3,7 @@ import asyncio
 from alembic import context
 
 from app.config import Settings
-from app.database import clubs  # noqa: F401
+from app.database import clubs, study  # noqa: F401
 from app.database.models import Base
 from app.database.session import connect
 

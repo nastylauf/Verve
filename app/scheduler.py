@@ -24,7 +24,9 @@ async def claim(sessions):
         statement = (
             select(NotificationJob)
             .where(eligible)
-            .order_by(NotificationJob.scheduled_at, NotificationJob.id)
+            .order_by(
+                NotificationJob.type == "digest", NotificationJob.scheduled_at, NotificationJob.id
+            )
             .limit(1)
             .with_for_update(skip_locked=True)
         )

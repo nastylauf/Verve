@@ -13,7 +13,7 @@ async def check():
     redis = Redis.from_url(settings.redis_url.get_secret_value())
     try:
         async with asyncio.timeout(4), engine.connect() as connection:
-            await connection.execute(text("SELECT 1 FROM notification_jobs LIMIT 1"))
+            await connection.execute(text("SELECT 1 FROM digests LIMIT 1"))
             await redis.ping()
     finally:
         await redis.aclose()

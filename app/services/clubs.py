@@ -66,6 +66,7 @@ def promo_price(slot, code=None):
 
 
 async def reserve(session, slot_id, user_id):
+    await session.get(User, user_id, with_for_update=True)
     slot = await session.get(ClubSlot, slot_id, with_for_update=True, populate_existing=True)
     now = await session.scalar(select(func.clock_timestamp()))
     if (
@@ -92,6 +93,12 @@ async def reserve(session, slot_id, user_id):
         if existing.status == "paid":
             raise ValueError("ты уже записан")
         return await session.get(Order, existing.id)
+    if await session.scalar(
+        select(Booking.id).where(
+            Booking.user_id == user_id, Booking.status == "pending", Booking.reserved_until > now
+        )
+    ):
+        raise ValueError("у тебя уже есть неоплаченная бронь")
     if slot.capacity and await occupied(session, slot_id, now) >= slot.capacity:
         raise ValueError("все места заняты")
     booking = Booking(
@@ -284,10 +291,9 @@ async def send_club_message(bot, chat, event, slot, now):
             await bot.send_message(chat, slot.workbook)
     elif event == "reminder":
         minutes = ceil((slot.starts_at - now).total_seconds() / 60)
-        words = "\n".join(f"{i}. {line}" for i, line in enumerate(slot.words.splitlines(), 1))
         await bot.send_message(
             chat,
-            TEMPLATES[slot.language].format(minutes=minutes, words=words, url=slot.meeting_url),
+            TEMPLATES[slot.language].format(minutes=minutes, url=slot.meeting_url),
         )
     elif event == "moved":
         await bot.send_message(chat, f"новое время клуба: {slot.starts_at:%d.%m %H:%M} UTC")

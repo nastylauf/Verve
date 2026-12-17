@@ -26,15 +26,19 @@ class RateLimitMiddleware(BaseMiddleware):
 
     async def __call__(self, handler, event, data):
         # Cap bursts across bot processes.
-        key = f"verve:{self.bot_id}:rate:{event.from_user.id}"
+        kind = "callback" if isinstance(event, CallbackQuery) else "message"
+        settings = data["settings"]
+        key = f"verve:{self.bot_id}:rate:{event.from_user.id}:{kind}"
         allowed = await self.redis.eval(
             """
             local count = redis.call('INCR', KEYS[1])
-            if count == 1 then redis.call('EXPIRE', KEYS[1], 2) end
-            return count <= 6
+            if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+            return count <= tonumber(ARGV[2])
             """,
             1,
             key,
+            getattr(settings, kind + "_window"),
+            getattr(settings, kind + "_limit"),
         )
         if not allowed:
             if isinstance(event, CallbackQuery):

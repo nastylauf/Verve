@@ -1,0 +1,39 @@
+name: verve04-test
+services:
+  demo:
+    profiles: ["demo"]
+    build: .
+    environment:
+      APP_ENV: demo
+      AI_MOCK: "true"
+      BOT_TOKEN: ${DEMO_BOT_TOKEN:-}
+      POSTGRES_DB: verve_test
+      POSTGRES_USER: verve
+      POSTGRES_PASSWORD: ${TEST_DB_PASSWORD:?set TEST_DB_PASSWORD}
+      REDIS_URL: redis://redis:6379/1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: verve_test
+      POSTGRES_USER: verve
+      POSTGRES_PASSWORD: ${TEST_DB_PASSWORD:?set TEST_DB_PASSWORD}
+    ports: ["127.0.0.1:${TEST_PG_PORT:-55447}:5432"]
+    volumes: ["pg:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "verve", "-d", "verve_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["127.0.0.1:${TEST_REDIS_PORT:-56447}:6379"]
+    volumes: ["cache:/data"]
+volumes:
+  pg:
+  cache:

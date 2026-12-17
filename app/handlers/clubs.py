@@ -202,9 +202,17 @@ async def input_step(message, state, settings, session):
             await state.clear()
             await message.answer("встреча перенесена")
             return
-        fields = data["fields"]
+        fields = {
+            k: v
+            for k, v in data["fields"].items()
+            if k in PROMPTS or k in ("timezone", "workbook_kind")
+        }
         field = data["field"]
-        fields.update(await parse_step(field, message, fields, settings))
+        if field not in PROMPTS:
+            # Resume a draft saved before the workbook step was simplified.
+            field = data["field"] = "meeting_url"
+            await state.update_data(field=field, fields=fields)
+        fields.update(parse_step(field, message, fields))
     except ValueError:
         await message.answer(PROMPTS[data.get("field", "starts_at")])
         return
@@ -212,14 +220,8 @@ async def input_step(message, state, settings, session):
     if field != steps[-1]:
         following = steps[steps.index(field) + 1]
         await state.update_data(field=following, fields=fields)
-        prompt = PROMPTS[following]
-        if following == "words" and fields["suggestion"]:
-            prompt = (
-                f"{fields['suggestion']}\n\nпроверь слова. отправь + для принятия или " + prompt
-            )
-        await message.answer(prompt)
+        await message.answer(PROMPTS[following])
         return
-    fields.pop("suggestion", None)
     fields["starts_at"] = datetime.fromisoformat(fields["starts_at"])
     slot = ClubSlot(**fields)
     async with session.begin():
@@ -229,7 +231,7 @@ async def input_step(message, state, settings, session):
     await state.update_data(draft=slot.id)
     await message.answer_photo(slot.photo, caption=caption(slot))
     await message.answer(
-        f"места: {slot.capacity or 'без ограничения'}\n{slot.words}\n{slot.meeting_url}",
+        f"места: {slot.capacity or 'без ограничения'}\n{slot.meeting_url}",
         reply_markup=menu(
             owner, [("опубликовать", "publish", slot.id), ("отменить", "discard", slot.id)]
         ),

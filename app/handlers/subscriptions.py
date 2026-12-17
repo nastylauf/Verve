@@ -26,7 +26,7 @@ async def paysupport(message, settings):
 
 
 @router.callback_query(F.data.startswith(("subscription:", "trial:", "lang:")))
-async def purchase(callback, session, profile):
+async def purchase(callback, session, profile, state):
     parts = callback.data.split(":")
     if not profile or parts[-1] != str(callback.from_user.id):
         await callback.answer("эта кнопка недоступна", show_alert=True)
@@ -35,42 +35,26 @@ async def purchase(callback, session, profile):
     owner = profile.telegram_id
     if action == "subscription":
         await callback.answer()
-        await callback.message.answer(
-            "для подключения полной версии напиши владелице",
-            reply_markup=keyboard(
-                [
-                    [
-                        Button(
-                            text="подключить полную версию",
-                            url=f"https://t.me/ryuwork?text={quote(PRO_REQUEST)}",
-                        )
-                    ],
-                ]
-            ),
-        )
-        from app.services.subscriptions import query
+        from app.services.users import current_subscription
 
-        eligible = await query(
-            session,
-            """SELECT 1 FROM users u JOIN subscriptions s ON s.user_id=u.id
-            WHERE u.id=:uid AND trial_claimed_at IS NULL 
-            AND (s.plan='FREE' OR s.expires_at<=now())""",
-            uid=profile.id,
-        )
-        if eligible.first():
-            await callback.message.answer(
-                "попробуй полный тариф на 96 часов",
-                reply_markup=keyboard(
-                    [
-                        [
-                            Button(
-                                text="🎁 попробовать 4 дня бесплатно",
-                                callback_data=f"trial:{owner}",
-                            )
-                        ]
-                    ]
-                ),
+        tariff, _ = await current_subscription(session, profile)
+        await session.commit()
+        buttons = []
+        if tariff == "FREE" and not profile.trial_claimed_at:
+            buttons.append(
+                Button(text="🎁 попробовать 4 дня бесплатно", callback_data=f"trial:{owner}")
             )
+        buttons.append(
+            Button(
+                text="подключить полную версию",
+                url=f"https://t.me/ryuwork?text={quote(PRO_REQUEST)}",
+            )
+        )
+        await callback.message.answer(
+            "полный тариф — до двух языков и персональные статьи по интересам. "
+            "для подключения полной версии напиши владелице",
+            reply_markup=keyboard([buttons]),
+        )
         return
     try:
         async with session.begin():
@@ -93,6 +77,13 @@ async def purchase(callback, session, profile):
                 ).all()
                 if len(parts) != 3 or parts[1] not in {lang.language for lang in languages}:
                     raise ValueError("язык недоступен")
+                if len(languages) < 2:
+                    raise ValueError("язык уже выбран")
+                from app.database.models import UserSettings
+
+                (
+                    await session.get(UserSettings, profile.id, with_for_update=True)
+                ).language_change = now
                 for lang in languages:
                     lang.active = lang.language == parts[1]
     except ValueError as error:
@@ -104,6 +95,11 @@ async def purchase(callback, session, profile):
         if action == "trial"
         else "язык для базового тарифа сохранён"
     )
+
+    if action == "trial":
+        from app.handlers.study import begin
+
+        await begin(callback.message, state, profile, True)
 
 
 async def grant_card(message, profile, state, session):

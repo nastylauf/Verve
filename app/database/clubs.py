@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -26,7 +26,9 @@ class ClubSlot(Base):
     photo: Mapped[str]
     workbook: Mapped[str]
     workbook_kind: Mapped[str]
-    words: Mapped[str]
+    # Retain historical data in metadata only, outside the ORM.
+    words = mapped_column(String, nullable=True)
+    __mapper_args__ = {"exclude_properties": ["words"]}
     meeting_url: Mapped[str]
     status: Mapped[str] = mapped_column(default="draft")
 

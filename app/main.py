@@ -11,7 +11,7 @@ from redis.asyncio import Redis
 from app.commands import public_commands
 from app.config import Settings
 from app.database.session import connect
-from app.handlers import admin, clubs, subscriptions, user
+from app.handlers import admin, clubs, study, subscriptions, user
 from app.health import check
 from app.middlewares import (
     PrivateChatMiddleware,
@@ -21,6 +21,8 @@ from app.middlewares import (
     safe_error,
 )
 from app.scheduler import JobRunner
+from app.services import digests
+from app.services.ai import AIService
 from app.services.clubs import delivery
 
 logger = logging.getLogger(__name__)
@@ -31,11 +33,16 @@ def create_dispatcher(settings, redis, sessions, bot_id):
     storage = RedisStorage(redis=redis, key_builder=key_builder)
     dispatcher = Dispatcher(
         storage=storage,
-        events_isolation=RedisEventIsolation(redis=redis, key_builder=key_builder),
+        events_isolation=RedisEventIsolation(
+            redis=redis, key_builder=key_builder, lock_kwargs={"timeout": 210}
+        ),
         settings=settings,
+        ai=AIService(settings, redis, sessions),
     )
     dispatcher.errors.register(safe_error)
-    dispatcher.include_routers(subscriptions.router, clubs.router, admin.router, user.router)
+    dispatcher.include_routers(
+        subscriptions.router, clubs.router, admin.router, study.router, user.router
+    )
     for observer in (dispatcher.message, dispatcher.callback_query):
         observer.outer_middleware(PrivateChatMiddleware())
         observer.outer_middleware(RateLimitMiddleware(redis, bot_id))
@@ -56,6 +63,10 @@ async def main():
 
     runner = JobRunner(sessions, subscription_handler(sessions, bot))
     runner.handlers["club"] = delivery(sessions, bot)
+    runner.handlers["digest"] = digests.delivery(sessions, bot)
+    runner.scheduler.add_job(
+        digests.schedule, "interval", seconds=30, args=[sessions], max_instances=1
+    )
     dispatcher = create_dispatcher(settings, redis, sessions, bot.id)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
