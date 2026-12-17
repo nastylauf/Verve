@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, UniqueConstraint
+from sqlalchemy import BigInteger, DateTime, ForeignKey, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -37,7 +37,11 @@ class Content(Base):
 
 class Task(Base):
     __tablename__ = "user_tasks"
-    __table_args__ = (UniqueConstraint("user_id", "day", "language", "pro"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "day", "language", "pro", "kind", name="uq_task_kind"),
+    )
+    kind: Mapped[str] = mapped_column(server_default="article")
+    audio_id: Mapped[str | None]
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     user_id: Mapped[int] = owner()
     day: Mapped[date]
@@ -89,3 +93,33 @@ class Usage(Base):
     inputs: Mapped[int | None]
     outputs: Mapped[int | None]
     status: Mapped[str]
+    characters: Mapped[int | None]
+
+
+class Word(Base):
+    __tablename__ = "user_vocabulary"
+    __table_args__ = (
+        UniqueConstraint("user_id", "language", "normalized", "sense", name="uq_word_sense"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    user_id: Mapped[int] = owner()
+    language: Mapped[str]
+    expression: Mapped[str]
+    normalized: Mapped[str]
+    sense: Mapped[str]
+    translation: Mapped[str]
+    example: Mapped[str]
+    pinyin: Mapped[str]
+    source: Mapped[str]
+    next_review_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    known_count: Mapped[int] = mapped_column(server_default="0")
+
+
+class AudioCache(Base):
+    __tablename__ = "audio_cache"
+    key: Mapped[str] = mapped_column(primary_key=True)
+    file_id: Mapped[str]
+    voice: Mapped[str]
+    provider: Mapped[str]

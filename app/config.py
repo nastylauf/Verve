@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     ai_mock: bool = False
     openai_api_key: SecretStr | None = None
     tts_provider: str | None = None
+    tts_enabled: bool = True
+    tts_model: str = "eleven_multilingual_v2"
+    tts_voices: dict[str, list[str]] = {}
+    tts_interval: int = Field(3, ge=1)
+    tts_price_per_million: int = Field(0, ge=0)
+    tts_timeout: int = Field(25, ge=1, le=45)
     elevenlabs_api_key: SecretStr | None = None
     yookassa_shop_id: str | None = None
     yookassa_secret_key: SecretStr | None = None

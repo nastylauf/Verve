@@ -311,10 +311,17 @@ async def test_telegram_routes_with_redis(database, monkeypatch):
             assert "язык" in (await click("setup")).text
             assert "уровень" in (await click("language:FR")).text
             assert "время" in (await click("level:3")).text
-            assert "сохранены" in (await feed(user_id, "00:00 UTC"))[-1].text
+            assert "калининград" in str((await click("cities:0")).reply_markup)
+            assert "берлин" in str((await click("cities:1")).reply_markup)
+            assert "Tokyo" in str((await feed(user_id, "tokyo"))[-1].reply_markup)
+            assert "Tokyo" in (await click("zone:Asia/Tokyo")).text
+            assert "выбери" in (await click("zone:Fake/Zone")).text
+            assert "проверь" in (await feed(user_id, "25:00"))[-1].text
+            assert "00:00 · Tokyo" in (await feed(user_id, "0:00"))[-1].text
             await schedule(database)
             async with database() as session:
                 profile = await find_user(session, user_id)
+                assert profile.timezone == "Asia/Tokyo"
                 job = await session.scalar(
                     select(NotificationJob)
                     .filter_by(type="digest")
@@ -350,7 +357,30 @@ async def test_telegram_routes_with_redis(database, monkeypatch):
                 await click(action)
             assert "второй" in (await click("done")).text
             await click("finish")
-            assert "сохранены" in (await feed(user_id, "10:00 Europe/Moscow"))[-1].text
+            assert "10:00 · Tokyo" in (await feed(user_id, "10:00"))[-1].text
+            from app.database.study import AudioCache
+            from app.services.tts import DemoSpeech
+
+            await redis.delete(f"verve:{bot.id}:rate:{user_id}:message", f"verve:ai:rate:{user_id}")
+            assert "вокабуляр" in (await click("vocab")).text
+            assert "пришли" in (await click("add")).text
+            assert "здравствуйте" in (await feed(user_id, "bonjour"))[-1].text
+            assert "выбери" in (await click("words:0")).text
+            await redis.delete(f"verve:ai:rate:{user_id}")
+            monkeypatch.setattr(DemoSpeech, "speak", AsyncMock(return_value=b"ID3" + bytes(500)))
+
+            async def telegram_result(bot, method, **kwargs):
+                if method.__api_method__ == "sendVoice":
+                    return SimpleNamespace(message_id=612, voice=SimpleNamespace(file_id="demo-fr"))
+                return SimpleNamespace(message_id=613)
+
+            send.side_effect = telegram_result
+            assert "лексика" in (await click(f"audio:FR:{day}")).text
+            send.side_effect = None
+            async with database.begin() as session:
+                for mid in (612, 613):
+                    assert await session.get(Binding, (user_id, mid))
+                await session.execute(delete(AudioCache).where(AudioCache.file_id == "demo-fr"))
             async with database.begin() as session:
                 await session.execute(
                     delete(NotificationJob).where(

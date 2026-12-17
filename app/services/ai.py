@@ -1,12 +1,14 @@
 import asyncio
 import json
 import re
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Protocol
 from uuid import uuid4
 
 import aiohttp
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from redis.exceptions import RedisError
 from sqlalchemy import func, select, text
 
 from app.database.study import Usage
@@ -78,6 +80,12 @@ class OpenAIProvider:
             if response.status >= 500:
                 raise Temporary
             if response.status == 429:
+                try:
+                    code = (await response.json())["error"]["code"]
+                except (KeyError, TypeError, ValueError, aiohttp.ContentTypeError):
+                    code = None
+                if code in ("insufficient_quota", "billing_hard_limit_reached"):
+                    raise Unavailable(OFF)
                 raise Unavailable(BUSY)
             if response.status != 200:
                 raise Unavailable(OFF)
@@ -94,7 +102,25 @@ class MockAIProvider:
     async def generate(self, payload):
         name = payload["response_format"]["json_schema"]["name"]
         data = json.loads(payload["messages"][1]["content"])
-        if name == "Article":
+        if name == "Definition":
+            term = data["term"]
+            sample = {
+                "hello": ("EN", "привет", "Hello, Anna!", ""),
+                "garden": ("EN", "сад", "We sat in the garden.", ""),
+                "break the ice": ("EN", "растопить лёд", "A joke helped break the ice.", ""),
+                "bonjour": ("FR", "здравствуйте", "Bonjour, Marie !", ""),
+                "hola": ("ES", "привет", "¡Hola, Ana!", ""),
+                "hallo": ("DE", "привет", "Hallo, Anna!", ""),
+                "你好": ("ZH", "привет", "你好 (nǐ hǎo)！", "nǐ hǎo"),
+                "花园": ("ZH", "сад", "这是 (zhè shì) 花园 (huāyuán)。", "huāyuán"),
+            }.get(term.casefold())
+            if not sample:
+                raise Unavailable(
+                    "в демо попробуй hello, garden, bonjour, hola, hallo, 你好 или 花园"
+                )
+            lang, translation, example, pinyin = sample
+            result = dict(language=lang, translation=translation, example=example, pinyin=pinyin)
+        elif name in ("Article", "Lesson", "Listening"):
             samples = {
                 "EN": "The quiet garden comes alive when the early birds sing.",
                 "FR": "Le jardin calme se réveille quand les oiseaux chantent.",
@@ -103,17 +129,57 @@ class MockAIProvider:
                 "ZH": "花园 (huāyuán) 里 (lǐ) 有 (yǒu) 很多 (hěnduō) 小鸟 (xiǎoniǎo)。",
             }
             lang = data["language"]
+            questions = {
+                "EN": "When does the garden come alive?",
+                "FR": "Quand le jardin se réveille-t-il ?",
+                "ES": "¿Cuándo despierta el jardín?",
+                "DE": "Wann erwacht der Garten?",
+                "ZH": "花园 (huāyuán) 里 (lǐ) 有 (yǒu) 什么 (shénme)？",
+            }
             line = samples[lang]
             words = re.findall(r"\w+ \([^)]+\)", line) if lang == "ZH" else line.split()[:5]
             result = dict(
                 text="[демо] " + " ".join([line] * 3),
                 words=words,
-                questions=[
-                    "花园 (huāyuán) 里 (lǐ) 有 (yǒu) 什么 (shénme)？"
-                    if lang == "ZH"
-                    else "что происходит в саду?"
-                ],
+                questions=[questions[lang]],
             )
+            if name in ("Lesson", "Listening"):
+                samples = {
+                    "EN": (
+                        "quiet garden|comes alive|early|birds|sing",
+                        "тихий сад|оживает|ранний|птицы|петь",
+                        "после when в описании привычного события используется настоящее время.",
+                    ),
+                    "DE": (
+                        "stille|Garten|erwacht|Vögel|singen",
+                        "тихий|сад|просыпается|птицы|поют",
+                        "после wenn глагол singen стоит в конце придаточного предложения.",
+                    ),
+                    "FR": (
+                        "jardin|calme|se réveille|oiseaux|chantent",
+                        "сад|тихий|просыпается|птицы|поют",
+                        "в se réveille местоимение se стоит перед глаголом.",
+                    ),
+                    "ES": (
+                        "jardín|tranquilo|despierta|cantan|pájaros",
+                        "сад|тихий|просыпается|поют|птицы",
+                        "в cantan los pájaros подлежащее стоит после глагола.",
+                    ),
+                    "ZH": (
+                        "|".join(words),
+                        "сад|внутри|имеется|много|птичка",
+                        "有 (yǒu) показывает наличие предметов в указанном месте.",
+                    ),
+                }
+                terms, meanings, grammar = samples[lang]
+                result.update(
+                    words=terms.split("|"),
+                    glossary=[dict(translation=x, example=line) for x in meanings.split("|")],
+                )
+                if name == "Listening":
+                    from app.services.demo_scripts import STORIES
+
+                    result.update(grammar=grammar, text=line + " " + STORIES[lang])
         elif name == "Feedback":
             result = dict(feedback="[демо] спасибо за ответ!", errors=[], repetitions=[], good=[])
         else:
@@ -145,6 +211,15 @@ redis.call('ZREM',KEYS[2],ARGV[1])
 if redis.call('GET',KEYS[3])==ARGV[1] then redis.call('DEL',KEYS[3]) end
 """
 
+# Revalidate admission after waiting for the budget lock, including on retry.
+CHECK_LEASE = """
+if redis.call('EXISTS','verve:ai:off')==1 then return 0 end
+if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
+if not redis.call('ZSCORE',KEYS[2],ARGV[1]) then return 0 end
+redis.call('SET',KEYS[3],1,'EX',ARGV[2])
+return 1
+"""
+
 
 class AIService:
     def __init__(self, settings, redis, sessions):
@@ -165,9 +240,10 @@ class AIService:
         c = self.cfg
         return (i * c.ai_input_price + o * c.ai_output_price + 999999) // 1000000
 
-    async def reserve(self, name):
+    async def reserve(self, name, *, amount=None, model=None):
         c = self.cfg
-        amount = self.cost(c.ai_input_tokens, c.ai_output_tokens)
+        if amount is None:
+            amount = self.cost(c.ai_input_tokens, c.ai_output_tokens)
         async with self.sessions.begin() as s:
             await s.execute(text("SELECT pg_advisory_xact_lock(404120)"))
             day = datetime.now(UTC).date()
@@ -177,7 +253,7 @@ class AIService:
             row = Usage(
                 day=day,
                 feature=name,
-                model="mock" if c.ai_mock else c.ai_model,
+                model="mock" if c.ai_mock else (model or c.ai_model),
                 cost=amount,
                 reserved=amount,
                 status="reserved",
@@ -217,12 +293,18 @@ class AIService:
         )
         if len(json.dumps(payload, ensure_ascii=False).encode()) + 512 > c.ai_input_tokens:
             raise Unavailable("слишком длинный текст. сократи его")
+        return await self.controlled(
+            uid, "ai", c.ai_interval, lambda keys, token: self.execute(keys, token, schema, payload)
+        )
+
+    async def controlled(self, uid, feature, interval, operation):
+        c = self.cfg
         token = uuid4().hex
         keys = [
             "verve:ai:total",
             "verve:ai:running",
             f"verve:ai:user:{uid}",
-            f"verve:ai:rate:{uid}",
+            f"verve:{feature}:rate:{uid}",
         ]
         try:
             async with asyncio.timeout(135):
@@ -237,12 +319,12 @@ class AIService:
                         token,
                         c.ai_parallel + c.ai_queue,
                         c.ai_parallel,
-                        c.ai_interval,
+                        interval,
                     )
                     if result < 0:
                         raise Unavailable(OFF if result == -2 else BUSY)
                     if result:
-                        return await self.execute(uid, schema, payload)
+                        return await operation(keys, token)
                     await asyncio.sleep(0.2)
                 raise Unavailable(BUSY)
         except Unavailable:
@@ -250,25 +332,37 @@ class AIService:
         except Exception:
             raise Unavailable(OFF) from None
         finally:
-            await self.redis.eval(RELEASE, 3, *keys[:3], token)
+            # Leases expire even if Redis goes offline during cleanup.
+            with suppress(RedisError, TimeoutError):
+                async with asyncio.timeout(2):
+                    await self.redis.eval(RELEASE, 3, *keys[:3], token)
 
-    async def execute(self, uid, schema, payload):
+    async def execute(self, keys, token, schema, payload):
         c = self.cfg
         for attempt in range(c.ai_retries + 1):
             if await self.redis.exists("verve:ai:off"):
                 raise Unavailable(OFF)
             rid = await self.reserve(schema.__name__)
+            dispatched = False
             try:
                 async with asyncio.timeout(c.ai_timeout):
-                    if await self.redis.exists("verve:ai:off"):
+                    if not await self.redis.eval(
+                        CHECK_LEASE, 3, keys[2], keys[1], keys[3], token, c.ai_interval
+                    ):
                         raise Unavailable(OFF)
-                    await self.redis.set(f"verve:ai:rate:{uid}", 1, ex=c.ai_interval)
+                    dispatched = True
                     raw, i, o = await self.provider.generate(payload)
             except (TimeoutError, Temporary, aiohttp.ClientConnectionError):
                 if attempt == c.ai_retries:
                     raise Unavailable(OFF) from None
                 await asyncio.sleep(max(c.ai_interval, 2**attempt))
                 continue
+            finally:
+                # Only release money if we know the provider was never invoked.
+                if not dispatched:
+                    async with self.sessions.begin() as s:
+                        row = await s.get(Usage, rid)
+                        row.cost, row.status = 0, "cancelled"
             if (
                 type(i) is not int
                 or type(o) is not int
@@ -279,4 +373,6 @@ class AIService:
             async with self.sessions.begin() as s:
                 row = await s.get(Usage, rid)
                 row.inputs, row.outputs, row.cost, row.status = i, o, self.cost(i, o), "received"
+            if i > c.ai_input_tokens or o > c.ai_output_tokens:
+                raise Unavailable(OFF)
             return schema.model_validate_json(raw)

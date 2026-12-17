@@ -15,13 +15,21 @@ from app.config import Settings
 from app.database.clubs import Booking, ClubSlot, Order
 from app.database.models import NotificationJob, User, UserSettings
 from app.database.session import connect
-from app.database.study import Analytics, Binding, Completion, Digest, Pending, Usage
+from app.database.study import Analytics, Binding, Completion, Digest, Usage, Word
 from app.services.ai import AIService, Article, Feedback, Unavailable
 from app.services.clubs import reserve
 from app.services.digests import delivery, schedule
 from app.services.study import answer, configure, open_article, resume, today, validate_article
 from app.services.subscriptions import grant
+from app.services.timezones import find_cities, parse_schedule
 from app.services.users import register
+
+
+def test_local_schedule():
+    assert parse_schedule("9:30", "Europe/Moscow") == ("09:30", "Europe/Moscow")
+    assert parse_schedule("10:00 Europe/Berlin", "UTC") == ("10:00", "Europe/Berlin")
+    assert "Europe/Moscow" in find_cities("Москва")
+    assert "America/New_York" in find_cities("New York")
 
 
 @pytest.fixture
@@ -75,7 +83,7 @@ async def test_shared_cache_reply_and_owner(lab):
     assert (await read(one))[0].id == a.id
     assert ai.provider.generate.await_count <= 1
     async with db.begin() as s:
-        assert len((await s.get(Pending, a.id)).words) == 5
+        assert len((await s.scalars(select(Word).filter_by(user_id=one.id))).all()) == 5
         s.add(Binding(chat=one.telegram_id, message=99, task=a.id))
     async with db() as s:
         with pytest.raises(ValueError):
@@ -326,11 +334,20 @@ async def test_user_exclusion_before_global_limit(lab):
         await task
 
 
-@pytest.mark.parametrize("status", [200, 401, 429, 503])
-async def test_provider_http(monkeypatch, status):
+@pytest.mark.parametrize(
+    "status,code",
+    [
+        (200, None),
+        (401, None),
+        (429, "insufficient_quota"),
+        (429, "rate_limit_exceeded"),
+        (503, None),
+    ],
+)
+async def test_provider_http(monkeypatch, status, code):
     from unittest.mock import MagicMock
 
-    from app.services.ai import OpenAIProvider, Temporary
+    from app.services.ai import BUSY, OFF, OpenAIProvider, Temporary
 
     client = MagicMock()
     client.return_value.__aenter__.return_value.post = MagicMock()
@@ -338,6 +355,7 @@ async def test_provider_http(monkeypatch, status):
     resp.status = status
     resp.json = AsyncMock(
         return_value=dict(
+            error=dict(code=code),
             choices=[dict(message=dict(content="{}"))],
             usage=dict(prompt_tokens=5, completion_tokens=2),
         )
@@ -347,8 +365,70 @@ async def test_provider_http(monkeypatch, status):
     if status == 200:
         assert await provider.generate({}) == ("{}", 5, 2)
     else:
-        with pytest.raises(Temporary if status == 503 else Unavailable):
+        with pytest.raises(Temporary if status == 503 else Unavailable) as error:
             await provider.generate({})
+        if status == 429:
+            assert str(error.value) == (OFF if code == "insufficient_quota" else BUSY)
+
+
+async def test_lost_lease_blocks_provider(lab):
+    db, ai, users = lab
+    ai.cfg.ai_input_price = ai.cfg.ai_output_price = 1
+    ai.cfg.ai_daily_budget = 1
+    uid = users[0].telegram_id
+    reserve = ai.reserve
+
+    async def lose_lease(name):
+        rid = await reserve(name)
+        await ai.redis.delete(f"verve:ai:user:{uid}")
+        return rid
+
+    ai.reserve = AsyncMock(side_effect=lose_lease)
+    ai.provider.generate = AsyncMock()
+    with pytest.raises(Unavailable):
+        await ai.call(uid, Feedback, "", {})
+    ai.provider.generate.assert_not_awaited()
+    async with db() as s:
+        usage = await s.scalar(select(Usage).order_by(Usage.id.desc()).limit(1))
+        assert (usage.reserved, usage.cost, usage.status) == (1, 0, "cancelled")
+
+
+async def test_control_outage(lab):
+    from redis.exceptions import ConnectionError
+    from sqlalchemy.exc import OperationalError
+
+    _, ai, users = lab
+    ai.provider.generate = AsyncMock()
+    ai.reserve = AsyncMock(side_effect=OperationalError("", {}, Exception()))
+    with pytest.raises(Unavailable):
+        await ai.call(users[0].telegram_id, Feedback, "", {})
+    ai.reserve.assert_awaited_once()
+    ai.redis = AsyncMock()
+    ai.redis.exists.side_effect = ai.redis.eval.side_effect = ConnectionError()
+    with pytest.raises(Unavailable):
+        await ai.call(users[1].telegram_id, Feedback, "", {})
+    ai.provider.generate.assert_not_awaited()
+
+
+@pytest.mark.parametrize("lang", ["EN", "DE", "FR", "ES", "ZH"])
+async def test_demo_languages(lang):
+    import json
+
+    from app.services.ai import MockAIProvider
+
+    raw, _, _ = await MockAIProvider().generate(
+        {
+            "response_format": {"json_schema": {"name": "Article"}},
+            "messages": [{}, {"content": json.dumps({"language": lang})}],
+        }
+    )
+    article = Article.model_validate_json(raw)
+    validate_article(article, lang)
+    assert "что" not in article.questions[0]
+    if lang == "ZH":
+        article.questions[0] = "花园 (huāyuán) 里 (li) 有 (yǒu) 什么 (shénme)？"
+        with pytest.raises(Unavailable):
+            validate_article(article, lang)
 
 
 async def test_webhook_retry_and_body_limit(monkeypatch):
@@ -408,3 +488,188 @@ async def test_disabled_no_key_and_invalid_settings(lab):
         with pytest.raises(ValueError):
             async with db.begin() as s:
                 await configure(s, users[0], {"ZH": [6, None]}, clock, zone)
+
+
+async def test_manual_vocabulary_and_speech(lab):
+    from types import SimpleNamespace
+
+    from app.database.study import AudioCache
+    from app.services.tts import TTSService
+    from app.services.vocabulary import Meaning, add_manual, personal_words, save_word
+
+    db, ai, (u, v) = lab
+    service = TTSService(ai)
+    service.provider.speak = AsyncMock(return_value=b"ID3" + bytes(500))
+    fid = uuid4().hex
+    send = AsyncMock(return_value=SimpleNamespace(voice=SimpleNamespace(file_id=fid)))
+    async with db() as s:
+        with pytest.raises(ValueError):
+            await add_manual(s, u, "z" * 121, ai)
+        zh = await add_manual(s, u, "你好", ai)
+        assert zh.pinyin == "nǐ hǎo" and zh.language == "ZH"
+        await ai.redis.delete(f"verve:ai:rate:{u.telegram_id}")
+        word = await add_manual(s, u, "Garden", ai)
+        async with s.begin():
+            duplicate = await save_word(
+                s,
+                u.id,
+                "EN",
+                "  GARDEN  ",
+                "manual",
+                Meaning(translation="сад", example="A garden."),
+            )
+            assert duplicate.id == word.id
+            other = await save_word(
+                s,
+                u.id,
+                "EN",
+                "garden",
+                "manual",
+                Meaning(translation="огород", example="A vegetable garden."),
+            )
+            assert other.id != word.id
+            for i in range(7):
+                await save_word(s, u.id, "EN", f"example{i}", "manual")
+            review = await personal_words(s, u.id, "EN")
+            assert 3 <= len(review) <= 5 and "example6" in review
+        async with db() as foreign:
+            with pytest.raises(ValueError):
+                await service.deliver(foreign, v, send, wid=word.id)
+        await service.deliver(s, u, send, wid=word.id)
+        await service.deliver(s, u, send, wid=word.id)
+        assert send.await_args.args[0] == fid
+        service.provider.speak.assert_awaited_once()
+        with pytest.raises(Unavailable):
+            await service.deliver(s, u, send, wid=zh.id)
+        async with s.begin():
+            await s.execute(delete(AudioCache).where(AudioCache.file_id == fid))
+
+
+async def test_listening_and_article_same_day(lab):
+    from types import SimpleNamespace
+
+    from app.database.study import AudioCache
+    from app.services.digests import navigator
+    from app.services.tts import TTSService
+
+    db, ai, (u, v) = lab
+    day = today(u)
+    service = TTSService(ai)
+    fid = uuid4().hex
+    send = AsyncMock(return_value=SimpleNamespace(voice=SimpleNamespace(file_id=fid)))
+    async with db() as s:
+        async with s.begin():
+            await configure(s, u, {"DE": [3, None]}, "09:00", "UTC")
+        with pytest.raises(ValueError):
+            await open_article(s, u, "DE", day, ai, audio=True)
+        async with s.begin():
+            await grant(s, u, "trial", f"trial:{u.id}")
+            await configure(s, u, {"DE": [3, [1, 2, 3]]}, "09:00", "UTC")
+        task, body = await open_article(s, u, "DE", day, ai, audio=True)
+        assert "грамматика" in body
+        service.provider.speak = AsyncMock(side_effect=TimeoutError)
+        with pytest.raises(Unavailable):
+            await service.deliver(s, u, send, task=task)
+        send.assert_not_awaited()
+        await ai.redis.delete(f"verve:tts:rate:{u.telegram_id}")
+        service.provider.speak = AsyncMock(return_value=b"ID3" + bytes(200))
+        again, _ = await open_article(s, u, "DE", day, ai, audio=True)
+        assert task.id == again.id
+        for _ in range(2):
+            await service.deliver(s, u, send, task=task)
+        service.provider.speak.assert_awaited_once()
+        assert task.audio_id == fid
+        async with s.begin():
+            assert len((await s.scalars(select(Word).filter_by(user_id=u.id))).all()) == 5
+            s.add(Binding(chat=u.telegram_id, message=777, task=task.id))
+        await ai.redis.delete(f"verve:ai:rate:{u.telegram_id}")
+        ai.provider.generate = AsyncMock(wraps=ai.provider.generate)
+        article, _ = await open_article(s, u, "DE", day, ai)
+        assert article.id != task.id
+        import json
+
+        payload = ai.provider.generate.await_args.args[0]
+        assert len(json.loads(payload["messages"][1]["content"])["review"]) == 5
+        await ai.redis.delete(f"verve:ai:rate:{u.telegram_id}")
+        assert await answer(s, u, u.telegram_id, 777, "Die Vögel singen.", ai)
+        async with s.begin():
+            row = (await navigator(s, u)).inline_keyboard[0]
+            assert "✅" in row[1].text and "✅" not in row[0].text
+            await s.execute(delete(AudioCache).where(AudioCache.file_id == fid))
+
+
+async def test_tts_controls(lab):
+    from app.services.tts import TTSService
+
+    db, ai, (u, v) = lab
+    uid = u.telegram_id
+    service = TTSService(ai)
+    service.provider.speak = AsyncMock(return_value=b"ID3" + bytes(200))
+    await ai.redis.set("verve:tts:off", 1, ex=5)
+    try:
+        with pytest.raises(Unavailable):
+            await service.generate(uid, "hello", "en-us", "demo")
+    finally:
+        await ai.redis.delete("verve:tts:off", f"verve:tts:rate:{uid}")
+    service.demo = False
+    with pytest.raises(Unavailable):
+        service.options("EN")
+    ai.cfg.tts_price_per_million = 1000000
+    ai.cfg.ai_daily_budget = 4
+    with pytest.raises(Unavailable):
+        await service.generate(uid, "hello", "voice", "test")
+    service.provider.speak.assert_not_awaited()
+    ai.cfg.ai_daily_budget = 5
+    await service.generate(v.telegram_id, "hello", "voice", "test")
+    async with db() as s:
+        usage = await s.scalar(select(Usage).filter_by(feature="tts").order_by(Usage.id.desc()))
+        assert usage.characters == usage.cost == 5 and usage.status == "received"
+
+
+async def test_concurrent_pronunciation(lab):
+    from types import SimpleNamespace
+
+    from app.database.study import AudioCache
+    from app.services.tts import TTSService
+    from app.services.vocabulary import save_word
+
+    db, ai, users = lab
+    service = TTSService(ai)
+    fid = uuid4().hex
+    async with db.begin() as s:
+        words = [await save_word(s, u.id, "EN", fid + "a", "manual") for u in users]
+
+    async def speak(text, voice):
+        await asyncio.sleep(0.2)
+        return b"ID3" + bytes(256)
+
+    service.provider.speak = AsyncMock(side_effect=speak)
+    send = AsyncMock(return_value=SimpleNamespace(voice=SimpleNamespace(file_id=fid)))
+
+    async def deliver(user, word):
+        async with db() as s:
+            await service.deliver(s, user, send, wid=word.id)
+
+    await asyncio.gather(*(deliver(u, w) for u, w in zip(users, words, strict=True)))
+    assert send.await_count == 2 and send.await_args.args[0] == fid
+    service.provider.speak.assert_awaited_once()
+    async with db.begin() as s:
+        await s.execute(delete(AudioCache).where(AudioCache.file_id == fid))
+
+
+@pytest.mark.parametrize("lang", ["EN", "DE", "FR", "ES", "ZH"])
+async def test_listening_samples(lang):
+    import json
+
+    from app.services.ai import MockAIProvider
+    from app.services.vocabulary import Listening
+
+    raw, *_ = await MockAIProvider().generate(
+        dict(
+            response_format=dict(json_schema=dict(name="Listening")),
+            messages=[{}, dict(content=json.dumps(dict(language=lang)))],
+        )
+    )
+    lesson = Listening.model_validate_json(raw)
+    validate_article(lesson, lang)
+    assert len(lesson.words) == len(lesson.glossary) == 5

@@ -27,8 +27,8 @@ async def navigator(s, user):
     day = today(user)
     premium = await pro(s, user)
     done = set(
-        await s.scalars(
-            select(Task.language)
+        await s.execute(
+            select(Task.language, Task.kind)
             .filter_by(user_id=user.id, day=day, pro=premium)
             .where(Task.feedback.is_not(None))
         )
@@ -37,9 +37,24 @@ async def navigator(s, user):
     for lang in await active_languages(s, user):
         label = f"{FLAGS[lang]} {LANGUAGES[lang]}"
         suffix = f"{lang}:{day}"
-        row = [button(user, ("✅ " if lang in done else "") + label + ": статья", "read:" + suffix)]
+        row = [
+            button(
+                user,
+                ("✅ " if (lang, "article") in done else "") + label + ": статья",
+                "read:" + suffix,
+            )
+        ]
         if premium:
-            row.append(button(user, "🎧 " + LANGUAGES[lang] + ": аудио", "audio:" + suffix))
+            row.append(
+                button(
+                    user,
+                    ("✅ " if (lang, "audio") in done else "")
+                    + "🎧 "
+                    + LANGUAGES[lang]
+                    + ": аудио",
+                    "audio:" + suffix,
+                )
+            )
         rows.append(row)
     if not rows:
         raise ValueError("выбери язык в /settings")

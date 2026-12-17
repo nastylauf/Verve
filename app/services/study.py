@@ -1,8 +1,10 @@
 import re
+from contextlib import suppress
 from datetime import UTC, datetime, time, timedelta
 from html import escape
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from redis.exceptions import RedisError
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 
@@ -13,7 +15,6 @@ from app.database.study import (
     Completion,
     Content,
     Digest,
-    Pending,
     Preferences,
     Task,
 )
@@ -22,6 +23,7 @@ from app.services.ai import BUSY, OFF, Article, Feedback, Unavailable
 from app.services.clubs import LANGUAGES
 from app.services.subscriptions import locked_subscription
 from app.services.users import current_subscription
+from app.services.vocabulary import Lesson, Listening, personal_words, save_lesson, validate_chinese
 
 TOPICS = """🧠 психология и отношения
 ✈️ путешествия и эмиграция
@@ -76,7 +78,7 @@ async def configure(s, user, choices, clock, zone, now=None):
             raise ValueError
         hour = time.fromisoformat(clock)
     except (ValueError, ZoneInfoNotFoundError):
-        raise ValueError("проверь время и часовой пояс, например 09:00 Europe/Moscow") from None
+        raise ValueError("проверь время и город. пример времени — 09:00") from None
     await locked_subscription(s, user.id)
     premium = await pro(s, user)
     cfg = await s.get(UserSettings, user.id, with_for_update=True, populate_existing=True)
@@ -159,13 +161,10 @@ words, and successful phrases from the answer. Add tone-marked pinyin to Chinese
 def validate_article(article, lang):
     if lang == "ZH":
         for part in [article.text, *article.questions, *article.words]:
-            if not re.search("[一-鿿]", part) or re.search(
-                "[一-鿿]",
-                re.sub(r"[一-鿿]+\s*\([a-züāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ ']+\)", "", part, flags=re.I),
-            ):
-                raise Unavailable(OFF)
-            if not re.search("[āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ]", part, re.I):
-                raise Unavailable(OFF)
+            validate_chinese(part)
+        if isinstance(article, Lesson):
+            for entry in article.glossary:
+                validate_chinese(entry.example)
 
 
 def render(article):
@@ -177,15 +176,42 @@ def render(article):
     return body + "\n\n" + escape("\n".join(article.questions))
 
 
-class VocabularyService:
-    @staticmethod
-    def save(s, task, article):
-        s.add(Pending(task=task.id, words=article.words))
+GLOSSARY = """ Provide glossary entries in the exact order of words, each with a concise
+Russian translation and a natural example in the target language. Include tone-marked pinyin
+after every Chinese span. Naturally weave in the supplied review terms as well."""
+AUDIO_PROMPT = """Write a natural spoken monologue for about one minute (100-130 words)
+in the target language at the given level using interests if present. In text return the
+script only. Explain one colloquial grammar pattern in Russian starting lowercase.
+Provide comprehension questions in the target language and 5-8 distinct i+1 words from
+the script as exact substrings (rare idioms at C2/HSK6). For Chinese include tone-marked
+pinyin in parentheses after every Han span in the script, words and questions."""
 
 
-async def open_article(s, user, lang, day, ai):
+def decode(body):
+    schema = Listening if "grammar" in body else Lesson if "glossary" in body else Article
+    return schema.model_validate(body)
+
+
+def display(article):
+    if not isinstance(article, Listening):
+        return render(article)
+    lines = [f"{w} — {g.translation}" for w, g in zip(article.words, article.glossary, strict=True)]
+    return escape(
+        "📝 лексика\n"
+        + "\n".join(lines)
+        + "\n\n💬 живая грамматика\n"
+        + article.grammar
+        + "\n\n"
+        + "\n".join(article.questions)
+    )
+
+
+async def open_article(s, user, lang, day, ai, *, audio=False):
+    kind = "audio" if audio else "article"
     async with s.begin():
         premium = await access(s, user, lang, day)
+        if audio and not premium:
+            raise ValueError("аудио доступно с полным тарифом")
         digest = await s.get(Digest, (user.id, day))
         if digest:
             digest.opened = True
@@ -195,18 +221,25 @@ async def open_article(s, user, lang, day, ai):
         key = f"{'demo' if ai.cfg.ai_mock else 'live'}:{day}:{lang}:" + (
             f"pro:{user.id}" if premium else f"free:{level}"
         )
+        if audio:
+            key += ":audio"
         existing = await s.scalar(
-            select(Task).filter_by(user_id=user.id, day=day, language=lang, pro=premium)
+            select(Task).filter_by(user_id=user.id, day=day, language=lang, pro=premium, kind=kind)
         )
         if existing:
             if existing.content.split(":")[0] != key.split(":")[0]:
                 raise ValueError("сменилось окружение. попробуй завтра")
-            article = Article.model_validate((await s.get(Content, existing.content)).body)
-            return existing, render(article)
+            article = decode((await s.get(Content, existing.content)).body)
+            return existing, display(article)
         content = await s.get(Content, key)
+        review = await personal_words(s, user.id, lang) if premium and not audio else []
     if not content:
         lock = ai.redis.lock("verve:content:" + key, timeout=155, blocking_timeout=2)
-        if not await lock.acquire():
+        try:
+            acquired = await lock.acquire()
+        except RedisError:
+            raise Unavailable(OFF) from None
+        if not acquired:
             raise Unavailable(BUSY)
         try:
             async with s.begin():
@@ -214,13 +247,14 @@ async def open_article(s, user, lang, day, ai):
             if not content:
                 article = await ai.call(
                     user.telegram_id,
-                    Article,
-                    PROMPT,
+                    Listening if audio else Lesson,
+                    (AUDIO_PROMPT if audio else PROMPT) + GLOSSARY,
                     dict(
                         language=lang,
                         level=levels(lang)[level - 1],
                         day=str(day),
                         interests=interests,
+                        review=review,
                     ),
                 )
                 validate_article(article, lang)
@@ -231,25 +265,26 @@ async def open_article(s, user, lang, day, ai):
                         .on_conflict_do_nothing()
                     )
         finally:
-            await lock.release()
+            with suppress(RedisError):
+                await lock.release()
     async with s.begin():
         await locked_subscription(s, user.id)
         if premium != await access(s, user, lang, day):
             raise ValueError("тариф изменился")
         await s.execute(
             insert(Task)
-            .values(user_id=user.id, day=day, language=lang, pro=premium, content=key)
+            .values(user_id=user.id, day=day, language=lang, pro=premium, content=key, kind=kind)
             .on_conflict_do_nothing()
         )
         task = await s.scalar(
-            select(Task).filter_by(user_id=user.id, day=day, language=lang, pro=premium)
+            select(Task).filter_by(user_id=user.id, day=day, language=lang, pro=premium, kind=kind)
         )
         if task.content.split(":")[0] != key.split(":")[0]:
             raise ValueError("сменилось окружение. попробуй завтра")
-        article = Article.model_validate((await s.get(Content, task.content)).body)
-        if not await s.get(Pending, task.id):
-            VocabularyService.save(s, task, article)
-        return task, render(article)
+        article = decode((await s.get(Content, task.content)).body)
+        if not audio:
+            await save_lesson(s, task, article)
+        return task, display(article)
 
 
 async def owned(s, user, chat, message):
@@ -291,7 +326,11 @@ async def answer(s, user, chat, message, value, ai):
         user.telegram_id,
         Feedback,
         REVIEW,
-        dict(article=content.body, answer=value, language=task.language),
+        dict(
+            article={k: content.body[k] for k in ("text", "questions")},
+            answer=value,
+            language=task.language,
+        ),
     )
     async with s.begin():
         await locked_subscription(s, user.id)
